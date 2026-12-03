@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useStore, availableModels, availableProviders } from '../../store/useStore'
+import { useVideoTaskStore } from '../../store/videoTaskStore'
 import { tasksApi, getToken } from '../../api/client'
 import type { ProviderModel } from '../../types'
 
@@ -91,8 +92,6 @@ export default function VideoGeneration() {
   const [urlInput, setUrlInput] = useState('')
   const [videoUrlInput, setVideoUrlInput] = useState('')
   const [audioUrlInput, setAudioUrlInput] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [progress, setProgress] = useState<string | null>(null)
   const [videoUrl, setVideoUrl] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [videoLoadError, setVideoLoadError] = useState<string | null>(null)
@@ -107,19 +106,32 @@ export default function VideoGeneration() {
   const videoFileInputRef = useRef<HTMLInputElement>(null)
   const audioFileInputRef = useRef<HTMLInputElement>(null)
 
-  useEffect(() => {
-    const off = window.api?.onVideoProgress?.((p) => {
-      if (p?.message) setProgress(p.message)
-    })
-    return () => off?.()
-  }, [])
+  // 任务状态存放在全局 store：页面切换（组件卸载）后任务继续进行，
+  // 返回本页时可继续看到进度或最终结果。
+  const taskStatus = useVideoTaskStore((s) => s.status)
+  const busy = taskStatus === 'running'
+  const progress = useVideoTaskStore((s) => s.progress)
+  const taskVideoUrl = useVideoTaskStore((s) => s.videoUrl)
+  const taskError = useVideoTaskStore((s) => s.error)
+  const completedVersion = useVideoTaskStore((s) => s.completedVersion)
+  const startVideoTask = useVideoTaskStore((s) => s.start)
+  const displayError = error ?? (taskStatus === 'error' ? taskError : null)
 
   const loadHistory = useCallback(() => {
     if (!user.loggedIn) return
     tasksApi.listMine().then((r) => setHistoryTasks(r.tasks ?? [])).catch(() => {})
   }, [user.loggedIn])
 
-  useEffect(() => { loadHistory() }, [loadHistory])
+  // 任务结束后刷新历史列表（无论结束时是否停留在本页）
+  useEffect(() => { loadHistory() }, [loadHistory, completedVersion])
+
+  // 任务在页面切换期间完成：返回本页时恢复生成结果
+  useEffect(() => {
+    if (taskStatus === 'success' && taskVideoUrl) {
+      setVideoUrl(taskVideoUrl)
+      setVideoLoadError(null)
+    }
+  }, [taskStatus, taskVideoUrl])
 
   const chosen = mode === 'auto' ? pickAutoModel(videoModels, autoPriority) : videoModels.find((m) => m.id === selected) ?? null
   const supportsI2V = chosen?.supportsI2V ?? false
@@ -300,8 +312,9 @@ export default function VideoGeneration() {
       : { audios: audios.filter((_, i) => i !== idx) })
   }
 
-  const handleGenerate = async () => {
-    setError(null); setVideoUrl(null); setVideoLoadError(null); setProgress(null)
+  const handleGenerate = () => {
+    if (busy) return
+    setError(null); setVideoUrl(null); setVideoLoadError(null)
     if (needLogin) return setModal('login')
     if (needKeys || !chosen) return setModal('settings')
     if (genMode === 'i2v' && images.length === 0) { setError('图生视频模式下，请先上传或填写参考图片。'); return }
@@ -312,55 +325,53 @@ export default function VideoGeneration() {
         setError(`参考素材总数最多 ${maxTotalAssets} 个（当前 ${totalAssets} 个：图片+视频+音频合计）`); return
       }
     }
-    setBusy(true)
-    let status: 'success' | 'fail' = 'fail'
-    let videoUrlOut = ''
-    let errMsgOut = ''
-    const imageUrlForTask = genMode === 'i2v' && images.length > 0 ? images[0].url : ''
-    const primaryImageUrl = genMode === 'i2v' && images.length > 0 ? images[0].url : undefined
-    try {
-      // 协议、端点与路径全部来自后台供应商配置
-      const providerCfg = allProviders.find((p) => p.id === chosen.provider)
-      const protocol = providerCfg?.protocol
-      if (protocol) {
-        const apiKey = findKey(chosen.provider)
-        if (!apiKey) { setError('未找到该供应商 API 密钥，请在设置中配置。'); errMsgOut = '未找到该供应商 API 密钥'; return }
-        const result = await window.api.generateVideo({
-          provider: chosen.provider,
-          protocol,
-          apiKey,
-          model: chosen.id,
-          prompt,
-          resolution,
-          ratio,
-          duration: Number(duration),
-          imageUrl: primaryImageUrl,
-          imageUrls: genMode === 'i2v' ? images.map((i) => i.url) : undefined,
-          videos: genMode === 'i2v' && effectiveI2VMode === 'reference' && videos.length > 0 ? videos.map((v) => v.url) : undefined,
-          audios: genMode === 'i2v' && effectiveI2VMode === 'reference' && audios.length > 0 ? audios.map((a) => a.url) : undefined,
-          apiBaseUrl: providerCfg?.apiBaseUrl || '',
-          submitPath: providerCfg?.submitPath || undefined,
-          statusPath: providerCfg?.statusPath || undefined,
-          submitPathI2v: providerCfg?.submitPathI2v || undefined,
-          statusPathI2v: providerCfg?.statusPathI2v || undefined
-        })
-        setVideoUrl(result.videoUrl); setProgress('生成完成'); status = 'success'; videoUrlOut = result.videoUrl ?? ''
-      } else {
-        setProgress('演示生成中...')
-        await new Promise((r) => setTimeout(r, 1200))
-        setVideoUrl(null)
-        setError('【' + chosen.name + '】演示完成。该供应商尚未在后台配置生成协议、接口端点与任务路径，请先在后台「供应商管理」中补全后重试。')
-        status = 'success'
-      }
-    } catch (e: any) {
-      setError(e?.message ?? '生成失败'); status = 'fail'; errMsgOut = e?.message ?? '生成失败'
-    } finally {
-      setBusy(false)
-      if (chosen) {
-        // data URL（如 Sora 内容内联）体积过大，不写入任务记录
-        void tasksApi.record({ providerId: chosen.provider, modelId: chosen.id, genMode, status, resolution, ratio, duration, prompt, imageUrl: imageUrlForTask, videoUrl: videoUrlOut.startsWith('data:') ? '' : videoUrlOut, errorMessage: errMsgOut }).then(() => loadHistory()).catch(() => {})
-      }
+    // 协议、端点与路径全部来自后台供应商配置
+    const providerCfg = allProviders.find((p) => p.id === chosen.provider)
+    const protocol = providerCfg?.protocol
+    const meta = {
+      providerId: chosen.provider,
+      modelId: chosen.id,
+      genMode,
+      resolution,
+      ratio,
+      duration,
+      prompt,
+      imageUrl: genMode === 'i2v' && images.length > 0 ? images[0].url : ''
     }
+    if (!protocol) {
+      // 演示路径：该供应商尚未在后台配置生成协议
+      void startVideoTask({
+        params: null,
+        demoMessage: '【' + chosen.name + '】演示完成。该供应商尚未在后台配置生成协议、接口端点与任务路径，请先在后台「供应商管理」中补全后重试。',
+        meta
+      })
+      return
+    }
+    const apiKey = findKey(chosen.provider)
+    if (!apiKey) { setError('未找到该供应商 API 密钥，请在设置中配置。'); return }
+    const primaryImageUrl = genMode === 'i2v' && images.length > 0 ? images[0].url : undefined
+    void startVideoTask({
+      params: {
+        provider: chosen.provider,
+        protocol,
+        apiKey,
+        model: chosen.id,
+        prompt,
+        resolution,
+        ratio,
+        duration: Number(duration),
+        imageUrl: primaryImageUrl,
+        imageUrls: genMode === 'i2v' ? images.map((i) => i.url) : undefined,
+        videos: genMode === 'i2v' && effectiveI2VMode === 'reference' && videos.length > 0 ? videos.map((v) => v.url) : undefined,
+        audios: genMode === 'i2v' && effectiveI2VMode === 'reference' && audios.length > 0 ? audios.map((a) => a.url) : undefined,
+        apiBaseUrl: providerCfg?.apiBaseUrl || '',
+        submitPath: providerCfg?.submitPath || undefined,
+        statusPath: providerCfg?.statusPath || undefined,
+        submitPathI2v: providerCfg?.submitPathI2v || undefined,
+        statusPathI2v: providerCfg?.statusPathI2v || undefined
+      },
+      meta
+    })
   }
 
   const onSelectHistoryTask = (t: HistoryTask) => {
@@ -675,7 +686,7 @@ export default function VideoGeneration() {
             {chosen && (<span className="text-[11px] text-gray-400">当前使用：<b className="text-gray-600">{chosen.name}</b>{isConnected && (<span className="ml-1 text-green-500">· 已接入</span>)}</span>)}
           </div>
           {busy && progress && (<div className="flex items-center gap-2 rounded-lg border border-brand-100 bg-brand-50 px-3 py-2 text-xs text-brand-600"><span className="h-2 w-2 animate-pulse rounded-full bg-brand-500" />{progress}</div>)}
-          {error && (<div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-600">{error}</div>)}
+          {displayError && (<div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-600">{displayError}</div>)}
         </div>
         <div onMouseDown={startDrag} className="group relative w-1 shrink-0 cursor-col-resize bg-black/5 hover:bg-brand-300"><div className="absolute inset-y-0 -left-1 -right-1" /></div>
         <div className="flex flex-col gap-2 overflow-auto scroll-thin pl-2" style={{ width: ((1 - splitRatio) * 100) + '%' }}>
